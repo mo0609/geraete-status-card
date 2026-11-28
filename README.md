@@ -18,12 +18,16 @@ Auf den Button klicken, dann **Herunterladen** und den Browser neu laden. Ohne B
 type: custom:geraete-status-card
 title: Geräte-Status      # optional, ohne Titel entfällt die Kopfzeile
 battery_threshold: 20     # optional, Akku-Grenzwert in %
+offline_hours: 25         # optional, ab wann ein stilles Gerät als offline gilt (0 = aus)
 hide_when_ok: false       # optional, Karte ausblenden, wenn alles ok ist
 ```
 
 ## Was erkannt wird
 
-- **Keine Verbindung:** Mindestens eine Entität des Geräts ist `unavailable`.
+- **Keine Verbindung:** Mindestens eine Entität des Geräts ist `unavailable`, **oder** das Gerät hat sich länger als `offline_hours` nicht gemeldet.
+  - Ist in Zigbee2MQTT der Sensor **„Last seen“** aktiv, wird dieser genutzt (genaueste Methode).
+  - Sonst wird bei Zigbee-Akkugeräten die letzte Aktualisierung einer Entität genommen.
+  - Nach einem Neustart von Home Assistant kann es bis zu `offline_hours` dauern, bis ein totes Gerät ohne „Last seen“ wieder auftaucht.
 - **Akku schwach:** Ein Akku-Sensor liegt unter dem Grenzwert, oder ein `battery_low`-Binärsensor ist an.
 
 Damit Zigbee2MQTT offline-Geräte als `unavailable` meldet, muss in Zigbee2MQTT unter **Einstellungen → Verfügbarkeit** die Option aktiviert sein.

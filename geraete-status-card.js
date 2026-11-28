@@ -7,6 +7,7 @@
  *   type: custom:geraete-status-card
  *   title: Geräte-Status      # optional
  *   battery_threshold: 20     # optional, in %
+ *   offline_hours: 25         # optional, Gerät gilt als offline, wenn so lange nichts kam (0 = aus)
  *   hide_when_ok: false       # optional, Karte ausblenden wenn alles ok
  */
 
@@ -120,6 +121,13 @@ const STYLE = `
 const esc = (s) =>
   String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 
+function fmtAge(ms) {
+  const h = ms / 3600e3;
+  if (h < 1) return "unter 1 Std.";
+  if (h < 48) return `${Math.floor(h)} Std.`;
+  return `${Math.floor(h / 24)} Tagen`;
+}
+
 function batteryIcon(pct) {
   if (pct == null) return "mdi:battery-alert-variant-outline";
   const step = Math.max(10, Math.round(pct / 10) * 10);
@@ -131,6 +139,7 @@ class GeraeteStatusCard extends HTMLElement {
     this._config = {
       title: "Geräte-Status",
       battery_threshold: 20,
+      offline_hours: 25,
       hide_when_ok: false,
       ...config,
     };
@@ -155,8 +164,9 @@ class GeraeteStatusCard extends HTMLElement {
   _collect() {
     const hass = this._hass;
     const limit = Number(this._config.battery_threshold);
-    const offline = new Map(); // device_id -> item
-    const low = new Map();
+    const maxAge = Number(this._config.offline_hours) * 3600e3;
+    const now = Date.now();
+    const devs = new Map(); // device_id -> gesammelte Infos
 
     for (const [entityId, reg] of Object.entries(hass.entities || {})) {
       const platform = reg.platform;
@@ -173,26 +183,81 @@ class GeraeteStatusCard extends HTMLElement {
 
       const st = hass.states[entityId];
       if (!st) continue;
-      const source = platform === "matter" ? "Matter" : "Zigbee";
-      const name = dev.name_by_user || dev.name || entityId;
+      let d = devs.get(devId);
+      if (!d) {
+        d = {
+          devId,
+          entityId,
+          name: dev.name_by_user || dev.name || entityId,
+          source: platform === "matter" ? "Matter" : "Zigbee",
+          unavailable: false,
+          unavailableSince: null,
+          lastSeen: null, // aus dem Zigbee2MQTT-Sensor "last_seen"
+          lastUpdate: null, // jüngste Aktualisierung irgendeiner Entität
+          hasBattery: false,
+          pct: undefined,
+          batteryEntity: null,
+        };
+        devs.set(devId, d);
+      }
+
+      const ts = (v) => {
+        const t = Date.parse(v);
+        return isNaN(t) ? null : t;
+      };
 
       if (st.state === "unavailable") {
-        if (!offline.has(devId)) offline.set(devId, { devId, entityId, name, source });
+        d.unavailable = true;
+        d.entityId = entityId;
+        const since = ts(st.last_changed);
+        if (since && (!d.unavailableSince || since < d.unavailableSince)) d.unavailableSince = since;
         continue;
       }
-      if (st.attributes?.device_class !== "battery") continue;
 
+      if (/last_?seen/i.test(entityId)) {
+        const seen = ts(st.state);
+        if (seen && (!d.lastSeen || seen > d.lastSeen)) d.lastSeen = seen;
+        continue;
+      }
+
+      if (st.state !== "unknown") {
+        const upd = ts(st.last_updated);
+        if (upd && (!d.lastUpdate || upd > d.lastUpdate)) d.lastUpdate = upd;
+      }
+
+      if (st.attributes?.device_class !== "battery") continue;
+      d.hasBattery = true;
       if (entityId.startsWith("sensor.")) {
         const v = parseFloat(st.state);
-        if (!isNaN(v) && v < limit) low.set(devId, { devId, entityId, name, source, pct: Math.round(v) });
-      } else if (entityId.startsWith("binary_sensor.") && st.state === "on" && !low.has(devId)) {
-        low.set(devId, { devId, entityId, name, source, pct: null });
+        if (!isNaN(v)) {
+          d.batteryEntity = entityId;
+          if (v < limit) d.pct = Math.round(v);
+        }
+      } else if (entityId.startsWith("binary_sensor.") && st.state === "on" && d.pct === undefined) {
+        d.batteryEntity = entityId;
+        d.pct = null;
       }
     }
 
-    for (const id of offline.keys()) low.delete(id);
+    const offline = [];
+    const low = [];
+    for (const d of devs.values()) {
+      // Zuletzt gesehen: bevorzugt der last_seen-Sensor, sonst (nur bei Zigbee-Akkugeräten)
+      // die jüngste Aktualisierung einer Entität.
+      let seen = d.lastSeen;
+      if (seen == null && d.source === "Zigbee" && d.hasBattery) seen = d.lastUpdate;
+      const stale = maxAge > 0 && seen != null && now - seen > maxAge;
+
+      if (d.unavailable || stale) {
+        const since = d.lastSeen ?? (d.unavailable ? d.unavailableSince : seen);
+        offline.push({ devId: d.devId, entityId: d.entityId, name: d.name, source: d.source, ago: since ? fmtAge(now - since) : null });
+      } else if (d.pct !== undefined) {
+        low.push({ devId: d.devId, entityId: d.batteryEntity, name: d.name, source: d.source, pct: d.pct });
+      }
+    }
+
     const byName = (a, b) => a.name.localeCompare(b.name, "de");
-    return { offline: [...offline.values()].sort(byName), low: [...low.values()].sort(byName) };
+    return { offline: offline.sort(byName), low: low.sort(byName) };
   }
 
   _render() {
@@ -222,7 +287,7 @@ class GeraeteStatusCard extends HTMLElement {
             (d) => `<div class="row red" data-entity="${esc(d.entityId)}">
               <div class="icon"><ha-icon icon="mdi:lan-disconnect"></ha-icon></div>
               <div class="text"><div class="name">${esc(d.name)}</div>
-              <div class="sub">${d.source} · Keine Verbindung</div></div>
+              <div class="sub">${d.source} · ${d.ago ? "Offline seit " + d.ago : "Keine Verbindung"}</div></div>
             </div>`
           ),
           ...low.map(
